@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -486,5 +487,138 @@ func TestLaravelEndpointsScalarHTMLCSPNonceDisabledAndMultiSpec(t *testing.T) {
 	mobDocs := getReq(t, dynApp, "/api/mobile/docs")
 	if mobDocs.Code != http.StatusOK || !strings.Contains(mobDocs.Body.String(), `"bearerFormat":"zts_mob_"`) {
 		t.Fatalf("mobile inline docs failed: status=%d", mobDocs.Code)
+	}
+}
+
+func TestClonePreservesLargeIntsAndIsolatesUnserializableSpecs(t *testing.T) {
+	t.Parallel()
+
+	const bigID int64 = 9007199254740993
+	spec := openapi.NewSpec("Exact Int API", "1.0.0").
+		AddSchema("Event", openapi.IntegerFormatSchema("int64").WithExample(bigID).WithDefault(bigID))
+
+	svc := openapi.New()
+	svc.SetSpec(spec)
+	raw, err := svc.Spec().ToJSON()
+	if err != nil {
+		t.Fatalf("ToJSON: %v", err)
+	}
+	if !strings.Contains(string(raw), "9007199254740993") {
+		t.Fatalf("large int64 rounded during Clone: %s", string(raw))
+	}
+
+	// Unserializable math.NaN() must still deep-clone without aliasing mutable maps/schemas.
+	nanSpec := openapi.NewSpec("NaN API", "1.0.0").
+		AddSchema("Metric", openapi.NumberSchema().WithDescription("orig").WithExample(math.NaN()))
+	svc.SetSpec(nanSpec)
+	nanSpec.Components.Schemas["Metric"].Description = "mutated-original"
+
+	snap := svc.Spec()
+	if snap.Components.Schemas["Metric"].Description != "orig" {
+		t.Fatalf("Clone fell back to shallow copy: description=%q, want orig", snap.Components.Schemas["Metric"].Description)
+	}
+	snap.Components.Schemas["Metric"].Description = "mutated-snapshot"
+	if svc.Spec().Components.Schemas["Metric"].Description != "orig" {
+		t.Fatalf("Snapshot mutation leaked back into Service spec")
+	}
+}
+
+func TestNullableEnumAndStructLiteralMarshaling(t *testing.T) {
+	t.Parallel()
+
+	nullableEnum := openapi.EnumStringsSchema("active", "archived").Nullable()
+	raw, err := json.Marshal(nullableEnum)
+	if err != nil {
+		t.Fatalf("marshal nullable enum: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	anyOf, ok := obj["anyOf"].([]any)
+	if !ok || len(anyOf) != 2 {
+		t.Fatalf("nullable enum should wrap in anyOf, got %s", string(raw))
+	}
+	// Double nullable on enum must be idempotent.
+	dblRaw, _ := json.Marshal(nullableEnum.Nullable())
+	if string(dblRaw) != string(raw) {
+		t.Fatalf("double nullable enum not idempotent: %s vs %s", string(dblRaw), string(raw))
+	}
+
+	// Struct literal Operation and RequestBody must emit {} not null for required maps.
+	litSpec := openapi.NewSpec("Literal API", "1.0.0").
+		Post("/raw", (&openapi.Operation{Summary: "Raw"}).WithRequestBody(&openapi.RequestBody{Description: "Body"}))
+	litJSON, err := litSpec.ToJSON()
+	if err != nil {
+		t.Fatalf("ToJSON literal spec: %v", err)
+	}
+	if strings.Contains(string(litJSON), `"responses":null`) || strings.Contains(string(litJSON), `"content":null`) {
+		t.Fatalf("struct literals marshaled null maps: %s", string(litJSON))
+	}
+}
+
+func TestInlineSpecErrorPreservesConfigNoErrorEchoIntegrityAndPreRegisterMutate(t *testing.T) {
+	t.Parallel()
+
+	badInline := openapi.NewSpec("Billing API", "1.0.0").
+		AddSchema("Bad", openapi.NumberSchema().WithExample(math.NaN()))
+	cfg := openapi.DefaultConfig()
+	cfg.AllowInlineSpec = true
+	cfg.SpecPath = "/billing/openapi.json"
+	cfg.APIKeyHeader = "x-billing-key"
+	cfg.StoragePrefix = "billing"
+	cfg.DefaultTheme = openapi.ThemeDark
+	cfg.ScalarIntegrity = "sha384-abc123DEF+/"
+
+	// Non-strict RenderDocsHTML drops only inlineSpec and keeps validated SpecURL/header/prefix/theme.
+	rendered := openapi.RenderDocsHTML(badInline, cfg, "")
+	for _, want := range []string{
+		`"specUrl":"/billing/openapi.json"`,
+		`"inlineSpec":null`,
+		`"apiKeyHeader":"x-billing-key"`,
+		`"storagePrefix":"billing"`,
+		`"defaultTheme":"dark"`,
+		`integrity="sha384-abc123DEF+/" crossorigin="anonymous"`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("RenderDocsHTML missing %q on inlineSpec serialization fallback", want)
+		}
+	}
+
+	// Strict TryRenderDocsHTML and DocsResponse fail cleanly on unserializable inlineSpec.
+	if _, err := openapi.TryRenderDocsHTML(badInline, cfg, "", ""); err == nil {
+		t.Fatal("expected TryRenderDocsHTML to fail on unserializable inlineSpec")
+	}
+	errResp := openapi.DocsResponse(badInline, cfg, "")
+	if errResp.Status != http.StatusInternalServerError {
+		t.Fatalf("DocsResponse status = %d, want 500", errResp.Status)
+	}
+
+	// Invalid config values must NOT be echoed in HTTP 500 bodies.
+	leakApp := newTestApp(t, openapi.New(func(c *openapi.Config) { c.Spec = sampleSpec() }), map[string]string{
+		"OPENAPI_ENABLED":        "true",
+		"OPENAPI_API_KEY_HEADER": "X Secret Header",
+	}, nil)
+	leakRec := getReq(t, leakApp, "/api/docs")
+	if leakRec.Code != http.StatusInternalServerError || strings.Contains(leakRec.Body.String(), "X Secret Header") {
+		t.Fatalf("500 response leaked config header: status=%d body=%s", leakRec.Code, leakRec.Body.String())
+	}
+
+	// Invalid SRI integrity must be rejected.
+	if _, err := openapi.ValidateIntegrity(`sha384-abc" onclick="alert(1)`); err == nil {
+		t.Fatal("expected invalid SRI integrity to be rejected")
+	}
+
+	// Mutate called between New(with Config.Spec) and Register must survive boot.
+	preSvc := openapi.New(func(c *openapi.Config) {
+		c.Spec = openapi.NewSpec("Base API", "1.0.0")
+	})
+	preSvc.Mutate(func(s *openapi.Spec) {
+		s.Get("/api/v1/extra", openapi.NewOperation().WithSummary("Extra"))
+	})
+	preApp := newTestApp(t, preSvc, map[string]string{"OPENAPI_ENABLED": "true"}, nil)
+	preRec := getReq(t, preApp, "/api/openapi.json")
+	if preRec.Code != http.StatusOK || !strings.Contains(preRec.Body.String(), "/api/v1/extra") {
+		t.Fatalf("Register overwrote pre-boot Mutate changes: status=%d body=%s", preRec.Code, preRec.Body.String())
 	}
 }

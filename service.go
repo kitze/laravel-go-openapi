@@ -46,7 +46,7 @@ func (s *Service) applyConfig(base Config, appName string) {
 	s.cfg = cfg
 	s.appName = strings.TrimSpace(appName)
 
-	if cfg.Spec != nil {
+	if cfg.Spec != nil && !s.hasExplicitSpec {
 		s.spec = cfg.Spec.Clone()
 		s.hasExplicitSpec = true
 	} else if !s.hasExplicitSpec {
@@ -161,7 +161,7 @@ func (s *Service) handleDocs(r *web.Request) *web.Response {
 	nonce := CSPNonceFromContext(r)
 	opts, err := TryOptionsFromConfig(spec, cfg, appName, nonce)
 	if err != nil {
-		return web.Abortf(http.StatusInternalServerError, "%s", err.Error())
+		return web.Abort(http.StatusInternalServerError)
 	}
 	return DocsResponseWithOptions(opts)
 }
@@ -170,11 +170,11 @@ func (s *Service) handleDocs(r *web.Request) *web.Response {
 // enabling applications to mount multiple independent OpenAPI documents.
 func SpecResponse(spec *Spec) *web.Response {
 	if spec == nil {
-		return web.Abortf(http.StatusInternalServerError, "OpenAPI spec is nil")
+		return web.Abort(http.StatusInternalServerError)
 	}
 	raw, err := spec.ToJSON()
 	if err != nil {
-		return web.Abortf(http.StatusInternalServerError, "Failed to serialize OpenAPI spec: %v", err)
+		return web.Abort(http.StatusInternalServerError)
 	}
 	res := &web.Response{
 		Status: http.StatusOK,
@@ -195,7 +195,7 @@ func DocsResponse(spec *Spec, cfg Config, nonce string) *web.Response {
 	}
 	opts, err := TryOptionsFromConfig(spec, cfg, "", nonce)
 	if err != nil {
-		return web.Abortf(http.StatusInternalServerError, "%s", err.Error())
+		return web.Abort(http.StatusInternalServerError)
 	}
 	return DocsResponseWithOptions(opts)
 }
@@ -203,9 +203,12 @@ func DocsResponse(spec *Spec, cfg Config, nonce string) *web.Response {
 // DocsResponseWithOptions builds a 200 OK HTML *web.Response directly from DocsRenderOptions.
 func DocsResponseWithOptions(opts DocsRenderOptions) *web.Response {
 	if err := opts.Validate(); err != nil {
-		return web.Abortf(http.StatusInternalServerError, "%s", err.Error())
+		return web.Abort(http.StatusInternalServerError)
 	}
-	htmlDoc := RenderDocsHTMLWithOptions(opts)
+	htmlDoc, err := renderDocsHTMLStrict(opts)
+	if err != nil {
+		return web.Abort(http.StatusInternalServerError)
+	}
 	return web.HTML(htmlDoc).
 		WithHeader("Content-Type", "text/html; charset=utf-8").
 		WithHeader("X-Content-Type-Options", "nosniff").

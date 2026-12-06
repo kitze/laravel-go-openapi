@@ -81,6 +81,11 @@ type Config struct {
 	// Read from OPENAPI_SCALAR_CDN_URL.
 	ScalarCDNURL string
 
+	// ScalarIntegrity optionally sets a Subresource Integrity (SRI) hash (e.g. "sha384-...")
+	// on the Scalar <script> tag along with crossorigin="anonymous".
+	// Read from OPENAPI_SCALAR_INTEGRITY.
+	ScalarIntegrity string
+
 	// DefaultTheme sets the initial theme when no localStorage preference is saved ("system", "light", "dark").
 	// Read from OPENAPI_DEFAULT_THEME.
 	DefaultTheme Theme
@@ -127,6 +132,7 @@ func configFromEnv(env *config.Env) Config {
 	cfg.Title = env.String("OPENAPI_TITLE", "")
 	cfg.Subtitle = env.String("OPENAPI_SUBTITLE", DefaultSubtitle)
 	cfg.ScalarCDNURL = env.String("OPENAPI_SCALAR_CDN_URL", DefaultScalarCDNURL)
+	cfg.ScalarIntegrity = env.String("OPENAPI_SCALAR_INTEGRITY", "")
 	cfg.DefaultTheme = ParseTheme(env.String("OPENAPI_DEFAULT_THEME", string(DefaultTheme)))
 	cfg.APIKeyHeader = env.String("OPENAPI_API_KEY_HEADER", DefaultAPIKeyHeader)
 	cfg.StoragePrefix = env.String("OPENAPI_STORAGE_PREFIX", DefaultStoragePrefix)
@@ -148,7 +154,39 @@ func (c Config) Validate() error {
 	if _, err := ValidateHeaderName(c.APIKeyHeader); err != nil {
 		return err
 	}
+	if _, err := ValidateIntegrity(c.ScalarIntegrity); err != nil {
+		return err
+	}
 	return nil
+}
+
+// ValidateIntegrity validates an optional Subresource Integrity (SRI) attribute value
+// (empty or space-separated sha256-/sha384-/sha512- base64 digests).
+func ValidateIntegrity(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	tokens := strings.Fields(trimmed)
+	for _, tok := range tokens {
+		algo, digest, ok := strings.Cut(tok, "-")
+		if !ok || digest == "" {
+			return "", fmt.Errorf("%w: invalid OPENAPI_SCALAR_INTEGRITY", ErrInvalidConfig)
+		}
+		switch algo {
+		case "sha256", "sha384", "sha512":
+		default:
+			return "", fmt.Errorf("%w: unsupported OPENAPI_SCALAR_INTEGRITY algorithm %q", ErrInvalidConfig, algo)
+		}
+		for i := 0; i < len(digest); i++ {
+			b := digest[i]
+			isB64 := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '='
+			if !isB64 {
+				return "", fmt.Errorf("%w: invalid OPENAPI_SCALAR_INTEGRITY digest characters", ErrInvalidConfig)
+			}
+		}
+	}
+	return strings.Join(tokens, " "), nil
 }
 
 // ResolveTitle picks the first non-empty title in priority order:

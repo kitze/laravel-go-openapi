@@ -3,6 +3,7 @@ package openapi
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -273,25 +274,416 @@ func (s *Spec) ToPrettyJSON() ([]byte, error) {
 	return json.MarshalIndent(s, "", "  ")
 }
 
-// Clone deep-copies the Spec via JSON roundtrip so concurrent readers never race with mutations.
+// Clone performs a structural, cycle-safe deep copy of Spec so concurrent readers
+// never race with mutations and numeric values in any-typed fields retain exact types/precision.
 func (s *Spec) Clone() *Spec {
 	if s == nil {
 		return nil
 	}
-	raw, err := json.Marshal(s)
-	if err != nil {
-		cp := *s
-		return &cp
+	seenSchemas := make(map[*Schema]*Schema)
+	seenAny := make(map[uintptr]any)
+
+	out := &Spec{
+		OpenAPI: s.OpenAPI,
+		Info:    cloneInfo(s.Info),
 	}
-	var out Spec
-	if err := json.Unmarshal(raw, &out); err != nil {
-		cp := *s
-		return &cp
+	if s.Servers != nil {
+		out.Servers = slices.Clone(s.Servers)
 	}
-	if out.Paths == nil {
-		out.Paths = map[string]*PathItem{}
+	if s.Tags != nil {
+		out.Tags = slices.Clone(s.Tags)
 	}
-	return &out
+	out.Paths = make(map[string]*PathItem, len(s.Paths))
+	for k, v := range s.Paths {
+		out.Paths[k] = clonePathItem(v, seenSchemas, seenAny)
+	}
+	if s.Components != nil {
+		out.Components = cloneComponents(s.Components, seenSchemas, seenAny)
+	}
+	if s.Security != nil {
+		out.Security = cloneSecurityRequirements(s.Security)
+	}
+	return out
+}
+
+func cloneInfo(in Info) Info {
+	out := in
+	if in.Contact != nil {
+		c := *in.Contact
+		out.Contact = &c
+	}
+	if in.License != nil {
+		l := *in.License
+		out.License = &l
+	}
+	return out
+}
+
+func cloneSecurityRequirements(in []SecurityRequirement) []SecurityRequirement {
+	out := make([]SecurityRequirement, len(in))
+	for i, req := range in {
+		if req == nil {
+			continue
+		}
+		m := make(SecurityRequirement, len(req))
+		for k, scopes := range req {
+			m[k] = slices.Clone(scopes)
+		}
+		out[i] = m
+	}
+	return out
+}
+
+func cloneComponents(c *Components, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *Components {
+	if c == nil {
+		return nil
+	}
+	out := &Components{}
+	if c.Schemas != nil {
+		out.Schemas = make(map[string]*Schema, len(c.Schemas))
+		for k, v := range c.Schemas {
+			out.Schemas[k] = cloneSchema(v, seenSchemas, seenAny)
+		}
+	}
+	if c.SecuritySchemes != nil {
+		out.SecuritySchemes = make(map[string]SecurityScheme, len(c.SecuritySchemes))
+		for k, v := range c.SecuritySchemes {
+			out.SecuritySchemes[k] = cloneSecurityScheme(v)
+		}
+	}
+	return out
+}
+
+func cloneSecurityScheme(s SecurityScheme) SecurityScheme {
+	out := s
+	if s.Flows != nil {
+		flows := *s.Flows
+		if s.Flows.AuthorizationCode != nil {
+			flows.AuthorizationCode = cloneOAuthFlow(s.Flows.AuthorizationCode)
+		}
+		if s.Flows.ClientCredentials != nil {
+			flows.ClientCredentials = cloneOAuthFlow(s.Flows.ClientCredentials)
+		}
+		if s.Flows.Implicit != nil {
+			flows.Implicit = cloneOAuthFlow(s.Flows.Implicit)
+		}
+		if s.Flows.Password != nil {
+			flows.Password = cloneOAuthFlow(s.Flows.Password)
+		}
+		out.Flows = &flows
+	}
+	return out
+}
+
+func cloneOAuthFlow(f *OAuthFlow) *OAuthFlow {
+	if f == nil {
+		return nil
+	}
+	cp := *f
+	if f.Scopes != nil {
+		cp.Scopes = make(map[string]string, len(f.Scopes))
+		for k, v := range f.Scopes {
+			cp.Scopes[k] = v
+		}
+	}
+	return &cp
+}
+
+func clonePathItem(p *PathItem, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *PathItem {
+	if p == nil {
+		return nil
+	}
+	out := &PathItem{
+		Summary:     p.Summary,
+		Description: p.Description,
+		Get:         cloneOperation(p.Get, seenSchemas, seenAny),
+		Post:        cloneOperation(p.Post, seenSchemas, seenAny),
+		Put:         cloneOperation(p.Put, seenSchemas, seenAny),
+		Patch:       cloneOperation(p.Patch, seenSchemas, seenAny),
+		Delete:      cloneOperation(p.Delete, seenSchemas, seenAny),
+		Head:        cloneOperation(p.Head, seenSchemas, seenAny),
+		Options:     cloneOperation(p.Options, seenSchemas, seenAny),
+	}
+	if p.Parameters != nil {
+		out.Parameters = make([]Parameter, len(p.Parameters))
+		for i, param := range p.Parameters {
+			out.Parameters[i] = cloneParameter(param, seenSchemas, seenAny)
+		}
+	}
+	return out
+}
+
+func cloneOperation(o *Operation, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *Operation {
+	if o == nil {
+		return nil
+	}
+	out := &Operation{
+		Summary:     o.Summary,
+		Description: o.Description,
+		OperationID: o.OperationID,
+		Tags:        slices.Clone(o.Tags),
+		RequestBody: cloneRequestBody(o.RequestBody, seenSchemas, seenAny),
+		Deprecated:  o.Deprecated,
+	}
+	if o.Parameters != nil {
+		out.Parameters = make([]Parameter, len(o.Parameters))
+		for i, param := range o.Parameters {
+			out.Parameters[i] = cloneParameter(param, seenSchemas, seenAny)
+		}
+	}
+	if o.Responses != nil {
+		out.Responses = make(map[string]*Response, len(o.Responses))
+		for k, v := range o.Responses {
+			out.Responses[k] = cloneResponse(v, seenSchemas, seenAny)
+		}
+	}
+	if o.Security != nil {
+		sec := cloneSecurityRequirements(*o.Security)
+		out.Security = &sec
+	}
+	return out
+}
+
+func cloneParameter(p Parameter, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) Parameter {
+	out := p
+	out.Schema = cloneSchema(p.Schema, seenSchemas, seenAny)
+	out.Example = cloneAnyValue(p.Example, seenAny)
+	return out
+}
+
+func cloneMediaType(m MediaType, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) MediaType {
+	out := MediaType{
+		Schema:  cloneSchema(m.Schema, seenSchemas, seenAny),
+		Example: cloneAnyValue(m.Example, seenAny),
+	}
+	if m.Examples != nil {
+		out.Examples = make(map[string]any, len(m.Examples))
+		for k, v := range m.Examples {
+			out.Examples[k] = cloneAnyValue(v, seenAny)
+		}
+	}
+	return out
+}
+
+func cloneRequestBody(rb *RequestBody, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *RequestBody {
+	if rb == nil {
+		return nil
+	}
+	out := &RequestBody{
+		Description: rb.Description,
+		Required:    rb.Required,
+	}
+	if rb.Content != nil {
+		out.Content = make(map[string]MediaType, len(rb.Content))
+		for k, v := range rb.Content {
+			out.Content[k] = cloneMediaType(v, seenSchemas, seenAny)
+		}
+	}
+	return out
+}
+
+func cloneResponse(r *Response, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *Response {
+	if r == nil {
+		return nil
+	}
+	out := &Response{
+		Description: r.Description,
+	}
+	if r.Content != nil {
+		out.Content = make(map[string]MediaType, len(r.Content))
+		for k, v := range r.Content {
+			out.Content[k] = cloneMediaType(v, seenSchemas, seenAny)
+		}
+	}
+	if r.Headers != nil {
+		out.Headers = make(map[string]any, len(r.Headers))
+		for k, v := range r.Headers {
+			out.Headers[k] = cloneAnyValue(v, seenAny)
+		}
+	}
+	return out
+}
+
+func cloneSchema(s *Schema, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *Schema {
+	if s == nil {
+		return nil
+	}
+	if existing, ok := seenSchemas[s]; ok {
+		return existing
+	}
+	out := &Schema{
+		Type:        cloneAnyValue(s.Type, seenAny),
+		Format:      s.Format,
+		Title:       s.Title,
+		Description: s.Description,
+		Default:     cloneAnyValue(s.Default, seenAny),
+		Example:     cloneAnyValue(s.Example, seenAny),
+		Required:    slices.Clone(s.Required),
+		Ref:         s.Ref,
+		Pattern:     s.Pattern,
+	}
+	seenSchemas[s] = out
+
+	if s.Enum != nil {
+		out.Enum = make([]any, len(s.Enum))
+		for i, v := range s.Enum {
+			out.Enum[i] = cloneAnyValue(v, seenAny)
+		}
+	}
+	out.Items = cloneSchema(s.Items, seenSchemas, seenAny)
+	if s.Properties != nil {
+		out.Properties = make(map[string]*Schema, len(s.Properties))
+		for k, v := range s.Properties {
+			out.Properties[k] = cloneSchema(v, seenSchemas, seenAny)
+		}
+	}
+	out.AdditionalProperties = cloneSchema(s.AdditionalProperties, seenSchemas, seenAny)
+	if s.AnyOf != nil {
+		out.AnyOf = make([]*Schema, len(s.AnyOf))
+		for i, v := range s.AnyOf {
+			out.AnyOf[i] = cloneSchema(v, seenSchemas, seenAny)
+		}
+	}
+	if s.OneOf != nil {
+		out.OneOf = make([]*Schema, len(s.OneOf))
+		for i, v := range s.OneOf {
+			out.OneOf[i] = cloneSchema(v, seenSchemas, seenAny)
+		}
+	}
+	if s.AllOf != nil {
+		out.AllOf = make([]*Schema, len(s.AllOf))
+		for i, v := range s.AllOf {
+			out.AllOf[i] = cloneSchema(v, seenSchemas, seenAny)
+		}
+	}
+	if s.Minimum != nil {
+		v := *s.Minimum
+		out.Minimum = &v
+	}
+	if s.Maximum != nil {
+		v := *s.Maximum
+		out.Maximum = &v
+	}
+	if s.MinLength != nil {
+		v := *s.MinLength
+		out.MinLength = &v
+	}
+	if s.MaxLength != nil {
+		v := *s.MaxLength
+		out.MaxLength = &v
+	}
+	return out
+}
+
+func cloneAnyValue(v any, seen map[uintptr]any) any {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case string, bool, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, json.Number:
+		return x
+	case []string:
+		return slices.Clone(x)
+	case map[string]any:
+		if x == nil {
+			return nil
+		}
+		ptr := reflect.ValueOf(x).Pointer()
+		if ptr != 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		out := make(map[string]any, len(x))
+		if ptr != 0 {
+			seen[ptr] = out
+		}
+		for k, val := range x {
+			out[k] = cloneAnyValue(val, seen)
+		}
+		return out
+	case []any:
+		if x == nil {
+			return nil
+		}
+		ptr := reflect.ValueOf(x).Pointer()
+		if ptr != 0 && len(x) > 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		out := make([]any, len(x))
+		if ptr != 0 && len(x) > 0 {
+			seen[ptr] = out
+		}
+		for i, val := range x {
+			out[i] = cloneAnyValue(val, seen)
+		}
+		return out
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice:
+		if rv.IsNil() {
+			return v
+		}
+		ptr := rv.Pointer()
+		if ptr != 0 && rv.Len() > 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		if ptr != 0 && rv.Len() > 0 {
+			seen[ptr] = cp.Interface()
+		}
+		for i := 0; i < rv.Len(); i++ {
+			elem := rv.Index(i)
+			cloned := cloneAnyValue(elem.Interface(), seen)
+			if cloned != nil {
+				cv := reflect.ValueOf(cloned)
+				if cv.Type().AssignableTo(rv.Type().Elem()) {
+					cp.Index(i).Set(cv)
+					continue
+				}
+			}
+			cp.Index(i).Set(elem)
+		}
+		return cp.Interface()
+	case reflect.Map:
+		if rv.IsNil() {
+			return v
+		}
+		ptr := rv.Pointer()
+		if ptr != 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		if ptr != 0 {
+			seen[ptr] = cp.Interface()
+		}
+		iter := rv.MapRange()
+		for iter.Next() {
+			val := iter.Value()
+			cloned := cloneAnyValue(val.Interface(), seen)
+			if cloned != nil {
+				cv := reflect.ValueOf(cloned)
+				if cv.Type().AssignableTo(rv.Type().Elem()) {
+					cp.SetMapIndex(iter.Key(), cv)
+					continue
+				}
+			}
+			cp.SetMapIndex(iter.Key(), val)
+		}
+		return cp.Interface()
+	default:
+		return v
+	}
 }
 
 // Info describes API metadata.
@@ -453,6 +845,16 @@ type Operation struct {
 	Deprecated  bool                   `json:"deprecated,omitempty"`
 }
 
+// MarshalJSON ensures Responses always serializes as a JSON object ({}) rather than null.
+func (o Operation) MarshalJSON() ([]byte, error) {
+	type alias Operation
+	cp := alias(o)
+	if cp.Responses == nil {
+		cp.Responses = map[string]*Response{}
+	}
+	return json.Marshal(cp)
+}
+
 // NewOperation creates a new Operation.
 func NewOperation() *Operation {
 	return &Operation{Responses: map[string]*Response{}}
@@ -581,6 +983,16 @@ type RequestBody struct {
 	Description string               `json:"description,omitempty"`
 	Content     map[string]MediaType `json:"content"`
 	Required    bool                 `json:"required,omitempty"`
+}
+
+// MarshalJSON ensures Content always serializes as a JSON object ({}) rather than null.
+func (rb RequestBody) MarshalJSON() ([]byte, error) {
+	type alias RequestBody
+	cp := alias(rb)
+	if cp.Content == nil {
+		cp.Content = map[string]MediaType{}
+	}
+	return json.Marshal(cp)
 }
 
 // NewRequestBody creates an empty RequestBody.

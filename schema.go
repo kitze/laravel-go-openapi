@@ -110,14 +110,36 @@ func MapSchema(valueSchema *Schema) *Schema {
 }
 
 // NullableSchema produces an OpenAPI 3.1 nullable schema:
-//   - For typed schemas like {"type": "string"}, produces {"type": ["string", "null"]}.
-//   - Idempotent if "null" is already present in the type array.
-//   - For $ref or combinator schemas without a "type", wraps in {"anyOf": [s, {"type": "null"}]}.
+//   - For simple typed schemas like {"type": "string"}, produces {"type": ["string", "null"]}.
+//   - Idempotent if "null" is already present in the type array or anyOf.
+//   - For $ref, enum, or combinator schemas (where modifying "type" alone would still
+//     reject null), wraps in {"anyOf": [s, {"type": "null"}]}.
 func NullableSchema(s *Schema) *Schema {
 	if s == nil {
 		return NullSchema()
 	}
 	cp := *s
+
+	// Schemas with enum, $ref, or combinators cannot safely be made nullable by
+	// adding "null" to "type" alone because those constraints evaluate independently.
+	if len(cp.Enum) > 0 || cp.Ref != "" || len(cp.AnyOf) > 0 || len(cp.OneOf) > 0 || len(cp.AllOf) > 0 {
+		if len(cp.AnyOf) > 0 && cp.Type == nil && cp.Ref == "" && len(cp.Enum) == 0 && len(cp.OneOf) == 0 && len(cp.AllOf) == 0 {
+			for _, branch := range cp.AnyOf {
+				if isNullOnlySchema(branch) {
+					cp.AnyOf = slices.Clone(cp.AnyOf)
+					return &cp
+				}
+			}
+		}
+		if len(cp.Enum) > 0 && slices.Contains(cp.Enum, any(nil)) {
+			// Enum already explicitly permits null; still allow null in type if typed.
+		} else {
+			return &Schema{
+				AnyOf: []*Schema{&cp, NullSchema()},
+			}
+		}
+	}
+
 	switch ty := cp.Type.(type) {
 	case string:
 		if ty != "" && ty != "null" {
@@ -152,6 +174,14 @@ func NullableSchema(s *Schema) *Schema {
 			AnyOf: []*Schema{&cp, NullSchema()},
 		}
 	}
+}
+
+func isNullOnlySchema(s *Schema) bool {
+	if s == nil {
+		return false
+	}
+	ty, ok := s.Type.(string)
+	return ok && ty == "null" && s.Ref == "" && len(s.Enum) == 0 && len(s.AnyOf) == 0 && len(s.OneOf) == 0 && len(s.AllOf) == 0
 }
 
 // WithDescription sets the schema description and returns s.

@@ -24,15 +24,16 @@ func CSPNonceFromContext(ctx context.Context) string {
 
 // DocsRenderOptions configures rendering of the zero-build interactive Scalar API docs page.
 type DocsRenderOptions struct {
-	Title         string
-	Subtitle      string
-	SpecURL       string
-	ScalarCDNURL  string
-	DefaultTheme  Theme
-	APIKeyHeader  string
-	StoragePrefix string
-	InlineSpec    *Spec
-	Nonce         string
+	Title           string
+	Subtitle        string
+	SpecURL         string
+	ScalarCDNURL    string
+	ScalarIntegrity string
+	DefaultTheme    Theme
+	APIKeyHeader    string
+	StoragePrefix   string
+	InlineSpec      *Spec
+	Nonce           string
 }
 
 // String redacts Nonce and sanitizes ScalarCDNURL when logging DocsRenderOptions.
@@ -54,6 +55,9 @@ func (o DocsRenderOptions) Validate() error {
 		return err
 	}
 	if _, err := ValidateHeaderName(o.APIKeyHeader); err != nil {
+		return err
+	}
+	if _, err := ValidateIntegrity(o.ScalarIntegrity); err != nil {
 		return err
 	}
 	return nil
@@ -83,21 +87,26 @@ func OptionsFromConfig(spec *Spec, cfg Config, appName, nonce string) DocsRender
 	if err != nil {
 		apiKeyHeader = DefaultAPIKeyHeader
 	}
+	integrity, err := ValidateIntegrity(cfg.ScalarIntegrity)
+	if err != nil {
+		integrity = ""
+	}
 	subtitle := strings.TrimSpace(cfg.Subtitle)
 	if subtitle == "" {
 		subtitle = DefaultSubtitle
 	}
 
 	return DocsRenderOptions{
-		Title:         cfg.ResolveTitle(specTitle, appName),
-		Subtitle:      subtitle,
-		SpecURL:       specURL,
-		ScalarCDNURL:  cdnURL,
-		DefaultTheme:  ParseTheme(string(cfg.DefaultTheme)),
-		APIKeyHeader:  apiKeyHeader,
-		StoragePrefix: SanitizeStoragePrefix(cfg.StoragePrefix),
-		InlineSpec:    inline,
-		Nonce:         normalizeNonce(nonce),
+		Title:           cfg.ResolveTitle(specTitle, appName),
+		Subtitle:        subtitle,
+		SpecURL:         specURL,
+		ScalarCDNURL:    cdnURL,
+		ScalarIntegrity: integrity,
+		DefaultTheme:    ParseTheme(string(cfg.DefaultTheme)),
+		APIKeyHeader:    apiKeyHeader,
+		StoragePrefix:   SanitizeStoragePrefix(cfg.StoragePrefix),
+		InlineSpec:      inline,
+		Nonce:           normalizeNonce(nonce),
 	}
 }
 
@@ -115,6 +124,10 @@ func TryOptionsFromConfig(spec *Spec, cfg Config, appName, nonce string) (DocsRe
 	if err != nil {
 		return DocsRenderOptions{}, err
 	}
+	integrity, err := ValidateIntegrity(cfg.ScalarIntegrity)
+	if err != nil {
+		return DocsRenderOptions{}, err
+	}
 
 	var specTitle string
 	var inline *Spec
@@ -126,15 +139,16 @@ func TryOptionsFromConfig(spec *Spec, cfg Config, appName, nonce string) (DocsRe
 	}
 
 	return DocsRenderOptions{
-		Title:         cfg.ResolveTitle(specTitle, appName),
-		Subtitle:      strings.TrimSpace(cfg.Subtitle),
-		SpecURL:       specURL,
-		ScalarCDNURL:  cdnURL,
-		DefaultTheme:  ParseTheme(string(cfg.DefaultTheme)),
-		APIKeyHeader:  apiKeyHeader,
-		StoragePrefix: SanitizeStoragePrefix(cfg.StoragePrefix),
-		InlineSpec:    inline,
-		Nonce:         normalizeNonce(nonce),
+		Title:           cfg.ResolveTitle(specTitle, appName),
+		Subtitle:        strings.TrimSpace(cfg.Subtitle),
+		SpecURL:         specURL,
+		ScalarCDNURL:    cdnURL,
+		ScalarIntegrity: integrity,
+		DefaultTheme:    ParseTheme(string(cfg.DefaultTheme)),
+		APIKeyHeader:    apiKeyHeader,
+		StoragePrefix:   SanitizeStoragePrefix(cfg.StoragePrefix),
+		InlineSpec:      inline,
+		Nonce:           normalizeNonce(nonce),
 	}, nil
 }
 
@@ -150,7 +164,7 @@ func TryRenderDocsHTML(spec *Spec, cfg Config, appName, nonce string) (string, e
 	if err != nil {
 		return "", err
 	}
-	return RenderDocsHTMLWithOptions(opts), nil
+	return renderDocsHTMLStrict(opts)
 }
 
 type embeddedClientConfig struct {
@@ -164,17 +178,42 @@ type embeddedClientConfig struct {
 // RenderDocsHTMLWithOptions renders a complete, zero-build, CSP-friendly Scalar UI HTML page
 // with Light / Dark / System theme toggle and persisted x-api-key + Bearer localStorage auth.
 func RenderDocsHTMLWithOptions(opts DocsRenderOptions) string {
+	htmlDoc, _ := renderDocsHTML(opts, false)
+	return htmlDoc
+}
+
+func renderDocsHTMLStrict(opts DocsRenderOptions) (string, error) {
+	return renderDocsHTML(opts, true)
+}
+
+func renderDocsHTML(opts DocsRenderOptions, strict bool) (string, error) {
 	safeScalarURL, err := ValidateScalarScriptURL(opts.ScalarCDNURL)
 	if err != nil {
+		if strict {
+			return "", err
+		}
 		safeScalarURL = DefaultScalarCDNURL
 	}
 	safeSpecURL, err := ValidateRoutePath(opts.SpecURL, "OPENAPI_SPEC_PATH")
 	if err != nil {
+		if strict {
+			return "", err
+		}
 		safeSpecURL = DefaultSpecPath
 	}
 	safeAPIKeyHeader, err := ValidateHeaderName(opts.APIKeyHeader)
 	if err != nil {
+		if strict {
+			return "", err
+		}
 		safeAPIKeyHeader = DefaultAPIKeyHeader
+	}
+	safeIntegrity, err := ValidateIntegrity(opts.ScalarIntegrity)
+	if err != nil {
+		if strict {
+			return "", err
+		}
+		safeIntegrity = ""
 	}
 	safeStoragePrefix := SanitizeStoragePrefix(opts.StoragePrefix)
 
@@ -194,6 +233,10 @@ func RenderDocsHTMLWithOptions(opts DocsRenderOptions) string {
 	if cleanNonce := normalizeNonce(opts.Nonce); cleanNonce != "" {
 		nonceAttr = fmt.Sprintf(` nonce="%s"`, HTMLEscape(cleanNonce))
 	}
+	integrityAttr := ""
+	if safeIntegrity != "" {
+		integrityAttr = fmt.Sprintf(` integrity="%s" crossorigin="anonymous"`, HTMLEscape(safeIntegrity))
+	}
 
 	clientCfg := embeddedClientConfig{
 		SpecURL:       safeSpecURL,
@@ -204,7 +247,13 @@ func RenderDocsHTMLWithOptions(opts DocsRenderOptions) string {
 	}
 	embeddedConfigJSON, err := SafeJSONForScript(clientCfg)
 	if err != nil {
-		embeddedConfigJSON = `{"specUrl":"/api/openapi.json","inlineSpec":null,"defaultTheme":"system","apiKeyHeader":"x-api-key","storagePrefix":"laravel-openapi"}`
+		if strict {
+			return "", fmt.Errorf("openapi: failed to serialize embedded docs config: %w", err)
+		}
+		// Drop only the unserializable inline spec so validated SpecURL, theme,
+		// API key header, and storage namespace are never replaced with unrelated defaults.
+		clientCfg.InlineSpec = nil
+		embeddedConfigJSON, _ = SafeJSONForScript(clientCfg)
 	}
 
 	subtitleMarkup := ""
@@ -217,11 +266,12 @@ func RenderDocsHTMLWithOptions(opts DocsRenderOptions) string {
 		"__SUBTITLE_MARKUP__", subtitleMarkup,
 		"__ESCAPED_SPEC_URL__", escapedSpecURL,
 		"__ESCAPED_SCALAR_URL__", escapedScalarURL,
+		"__INTEGRITY_ATTR__", integrityAttr,
 		"__ESCAPED_API_KEY_HEADER__", escapedAPIKeyHeader,
 		"__NONCE_ATTR__", nonceAttr,
 		"__EMBEDDED_CONFIG_JSON__", embeddedConfigJSON,
 	)
-	return replacer.Replace(scalarDocsTemplate)
+	return replacer.Replace(scalarDocsTemplate), nil
 }
 
 // HTMLEscape escapes HTML text and attribute metacharacters (&, <, >, ", ').
@@ -603,7 +653,7 @@ const scalarDocsTemplate = `<!doctype html>
       </section>
     </header>
     <main id="scalar-app"></main>
-    <script src="__ESCAPED_SCALAR_URL__"__NONCE_ATTR__></script>
+    <script src="__ESCAPED_SCALAR_URL__"__INTEGRITY_ATTR____NONCE_ATTR__></script>
     <script__NONCE_ATTR__>
       (() => {
         const runtime = window.__LARAVEL_OPENAPI_DOCS__;
