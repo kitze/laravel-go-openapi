@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -620,5 +621,247 @@ func TestInlineSpecErrorPreservesConfigNoErrorEchoIntegrityAndPreRegisterMutate(
 	preRec := getReq(t, preApp, "/api/openapi.json")
 	if preRec.Code != http.StatusOK || !strings.Contains(preRec.Body.String(), "/api/v1/extra") {
 		t.Fatalf("Register overwrote pre-boot Mutate changes: status=%d body=%s", preRec.Code, preRec.Body.String())
+	}
+}
+
+func TestMutateDeadlockFreeAndIsolated(t *testing.T) {
+	t.Parallel()
+
+	svc := openapi.New(func(c *openapi.Config) {
+		c.Subtitle = "Sub From Config"
+	})
+
+	done := make(chan struct{})
+	var retainedSpec *openapi.Spec
+	externalSchema := openapi.StringSchema().WithDescription("initial")
+
+	go func() {
+		defer close(done)
+		svc.Mutate(func(spec *openapi.Spec) {
+			retainedSpec = spec
+			_ = svc.Spec()
+			spec.WithSummary(svc.Config().Subtitle)
+			spec.AddSchema("External", externalSchema)
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Mutate deadlocked when callback read Config()/Spec()")
+	}
+
+	// Mutating caller-owned schema or retained callback spec must not affect active spec.
+	externalSchema.WithDescription("mutated-external")
+	retainedSpec.WithSummary("mutated-retained")
+
+	got := svc.Spec()
+	if got.Info.Summary != "Sub From Config" {
+		t.Fatalf("retained spec mutation leaked: summary=%q", got.Info.Summary)
+	}
+	if got.Components.Schemas["External"].Description != "initial" {
+		t.Fatalf("external schema mutation leaked: desc=%q", got.Components.Schemas["External"].Description)
+	}
+}
+
+func TestCloneDeepIsolationOverlappingSlicesAndTypedNils(t *testing.T) {
+	t.Parallel()
+
+	type nestedExample struct {
+		Labels []string          `json:"labels"`
+		Meta   map[string]string `json:"meta"`
+	}
+	type cyclicNode struct {
+		Name string
+		Next *cyclicNode
+	}
+
+	ptrEx := &nestedExample{
+		Labels: []string{"original"},
+		Meta:   map[string]string{"k": "v"},
+	}
+	arrEx := [1]map[string]string{{"a": "b"}}
+	node := &cyclicNode{Name: "root"}
+	node.Next = node
+
+	backing := []any{"first", "second"}
+	var nilMap map[string]any
+	var nilSlice []any
+
+	spec := openapi.NewSpec("Clone API", "1.0.0").
+		AddSchema("PtrStruct", openapi.StringSchema().WithExample(ptrEx).WithDefault(arrEx)).
+		AddSchema("Cyclic", openapi.StringSchema().WithExample(node)).
+		AddSchema("Overlap", &openapi.Schema{
+			Type:    "array",
+			Default: backing[:1],
+			Example: backing[:2],
+		}).
+		AddSchema("TypedNil", &openapi.Schema{
+			Type:    "object",
+			Default: nilMap,
+			Example: nilSlice,
+		})
+
+	origTypedNilJSON, err := json.Marshal(spec.Components.Schemas["TypedNil"])
+	if err != nil {
+		t.Fatalf("marshal orig typed nil: %v", err)
+	}
+
+	svc := openapi.New()
+	svc.SetSpec(spec)
+
+	// Mutate caller-owned nested structures.
+	ptrEx.Labels[0] = "changed"
+	ptrEx.Meta["k"] = "changed"
+	arrEx[0]["a"] = "changed"
+	node.Name = "changed"
+	backing[0] = "changed"
+
+	cloned := svc.Spec()
+	gotPtr := cloned.Components.Schemas["PtrStruct"].Example.(*nestedExample)
+	if gotPtr.Labels[0] != "original" || gotPtr.Meta["k"] != "v" {
+		t.Fatalf("pointer/struct mutation leaked: %+v", gotPtr)
+	}
+	gotArr := cloned.Components.Schemas["PtrStruct"].Default.([1]map[string]string)
+	if gotArr[0]["a"] != "b" {
+		t.Fatalf("array map mutation leaked: %+v", gotArr)
+	}
+	gotNode := cloned.Components.Schemas["Cyclic"].Example.(*cyclicNode)
+	if gotNode.Name != "root" || gotNode.Next != gotNode {
+		t.Fatalf("cyclic pointer clone broken: %+v", gotNode)
+	}
+
+	gotDef := cloned.Components.Schemas["Overlap"].Default.([]any)
+	gotEx := cloned.Components.Schemas["Overlap"].Example.([]any)
+	if len(gotDef) != 1 || len(gotEx) != 2 || gotDef[0] != "first" || gotEx[1] != "second" {
+		t.Fatalf("overlapping slices corrupted: default=%v example=%v", gotDef, gotEx)
+	}
+
+	clonedTypedNilJSON, err := json.Marshal(cloned.Components.Schemas["TypedNil"])
+	if err != nil {
+		t.Fatalf("marshal cloned typed nil: %v", err)
+	}
+	if string(clonedTypedNilJSON) != string(origTypedNilJSON) {
+		t.Fatalf("typed nil JSON changed across Clone: orig=%s cloned=%s", origTypedNilJSON, clonedTypedNilJSON)
+	}
+}
+
+func TestEnvDependentConfigSpecAndDistinctRouteValidation(t *testing.T) {
+	t.Parallel()
+
+	// Env-dependent Config.Spec should rebuild on Register when no runtime override occurred.
+	svc := openapi.New(func(c *openapi.Config) {
+		c.Spec = openapi.NewSpec(c.ResolveTitle("", ""), "1.0.0")
+	})
+	app := newTestApp(t, svc, map[string]string{
+		"OPENAPI_ENABLED": "true",
+		"OPENAPI_TITLE":   "Production API",
+	}, nil)
+
+	rec := getReq(t, app, "/api/openapi.json")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"title":"Production API"`) {
+		t.Fatalf("expected env-derived spec title Production API, got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Route validation rejects query strings, fragments, and single-dot segments.
+	for _, bad := range []string{"/reference?format=json", "/reference#schema", "/api/./reference"} {
+		if _, err := openapi.ValidateRoutePath(bad, "OPENAPI_DOCS_PATH"); err == nil {
+			t.Errorf("expected ValidateRoutePath(%q) to fail", bad)
+		}
+	}
+
+	// Identical or trailing-slash-equivalent docs/spec paths must be rejected.
+	cfg := openapi.DefaultConfig()
+	cfg.DocsPath = "/reference"
+	cfg.SpecPath = "/reference/"
+	if err := cfg.Validate(); !errors.Is(err, openapi.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for colliding docs/spec paths, got %v", err)
+	}
+}
+
+func TestSpecValidationVersionsMethodsPathParamsAndNullableCombinators(t *testing.T) {
+	t.Parallel()
+
+	// Strict OpenAPI 3.1.x version check.
+	for _, badVer := range []string{"3.1.", "3.1.invalid", "3.1.0.42", " 3.1.0 ", "3.1.01"} {
+		s := openapi.NewSpec("API", "1.0.0")
+		s.OpenAPI = badVer
+		if err := s.Validate(); !errors.Is(err, openapi.ErrInvalidVersion) {
+			t.Errorf("expected ErrInvalidVersion for %q, got %v", badVer, err)
+		}
+	}
+	for _, okVer := range []string{"3.1.0", "3.1.1", "3.1.12"} {
+		s := openapi.NewSpec("API", "1.0.0")
+		s.OpenAPI = okVer
+		if err := s.Validate(); err != nil {
+			t.Errorf("expected version %q valid, got %v", okVer, err)
+		}
+	}
+
+	// Standard net/http uppercase method constants work; unsupported method does not create empty path.
+	s := openapi.NewSpec("API", "1.0.0").
+		AddOperation(http.MethodGet, "/users", openapi.NewOperation().AddStatusResponse(200, openapi.NewResponse("OK"))).
+		AddOperation("INVALID", "/ghost", openapi.NewOperation().AddStatusResponse(200, openapi.NewResponse("OK")))
+	if s.Paths["/users"] == nil || s.Paths["/users"].Get == nil {
+		t.Fatalf("expected http.MethodGet operation to be registered")
+	}
+	if _, exists := s.Paths["/ghost"]; exists {
+		t.Fatalf("unsupported HTTP method should not create empty path entry")
+	}
+
+	// PathItem.Merge deduplicates parameters by (name, in).
+	p1 := openapi.NewPathItem().
+		AddParameter(openapi.PathParam("id", openapi.StringSchema()).WithDescription("v1")).
+		WithGet(openapi.NewOperation().AddStatusResponse(200, openapi.NewResponse("OK")))
+	p2 := openapi.NewPathItem().
+		AddParameter(openapi.PathParam("id", openapi.StringSchema()).WithDescription("v2")).
+		WithPost(openapi.NewOperation().AddStatusResponse(201, openapi.NewResponse("Created")))
+	mergedSpec := openapi.NewSpec("API", "1.0.0").
+		AddPath("/users/{id}", p1).
+		AddPath("/users/{id}", p2)
+	if len(mergedSpec.Paths["/users/{id}"].Parameters) != 1 ||
+		mergedSpec.Paths["/users/{id}"].Parameters[0].Description != "v2" {
+		t.Fatalf("expected deduplicated parameter on merge, got %+v", mergedSpec.Paths["/users/{id}"].Parameters)
+	}
+	if err := mergedSpec.Validate(); err != nil {
+		t.Fatalf("expected merged spec valid, got %v", err)
+	}
+
+	// Operation validation: empty responses, nil response, invalid response key, optional path param, missing template param.
+	if err := openapi.NewSpec("API", "1.0.0").Get("/empty", openapi.NewOperation()).Validate(); err == nil {
+		t.Fatal("expected error for empty operation responses")
+	}
+	if err := openapi.NewSpec("API", "1.0.0").Get("/nilresp", openapi.NewOperation().AddResponse("200", nil)).Validate(); err == nil {
+		t.Fatal("expected error for nil response entry")
+	}
+	if err := openapi.NewSpec("API", "1.0.0").Get("/badcode", openapi.NewOperation().AddResponse("999", openapi.NewResponse("Bad"))).Validate(); err == nil {
+		t.Fatal("expected error for invalid response key 999")
+	}
+	if err := openapi.NewSpec("API", "1.0.0").Get("/okrange", openapi.NewOperation().AddResponse("2XX", openapi.NewResponse("OK")).AddResponse("default", openapi.NewResponse("Err"))).Validate(); err != nil {
+		t.Fatalf("expected 2XX + default valid, got %v", err)
+	}
+	if err := openapi.NewSpec("API", "1.0.0").Get("/users/{id}", openapi.NewOperation().AddStatusResponse(200, openapi.NewResponse("OK"))).Validate(); err == nil {
+		t.Fatal("expected error for missing template path parameter")
+	}
+	if err := openapi.NewSpec("API", "1.0.0").Get("/users/{id}", openapi.NewOperation().
+		AddParameter(openapi.PathParam("id", openapi.StringSchema()).WithRequired(false)).
+		AddStatusResponse(200, openapi.NewResponse("OK"))).Validate(); err == nil {
+		t.Fatal("expected error for optional path parameter")
+	}
+
+	// NullableSchema with enum containing nil AND allOf must wrap in anyOf.
+	combined := (&openapi.Schema{
+		Type:  "string",
+		Enum:  []any{"active", nil},
+		AllOf: []*openapi.Schema{openapi.StringSchema()},
+	}).Nullable()
+	if len(combined.AnyOf) != 2 {
+		t.Fatalf("expected NullableSchema with enum+allOf to wrap in anyOf, got %+v", combined)
+	}
+
+	// In-memory theme state helper present in rendered docs HTML.
+	docsHTML := openapi.RenderDocsHTML(openapi.NewSpec("Theme API", "1.0.0"), openapi.DefaultConfig(), "")
+	if !strings.Contains(docsHTML, "setThemePreference") {
+		t.Fatal("expected rendered docs HTML to maintain in-memory theme state via setThemePreference")
 	}
 }

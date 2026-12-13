@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -18,11 +19,13 @@ import (
 type Service struct {
 	configure []func(*Config)
 
+	writeMu        sync.Mutex
 	mu             sync.RWMutex
 	cfg            Config
 	appName        string
 	spec           *Spec
-	hasExplicitSpec bool
+	hasConfigSpec  bool
+	hasRuntimeSpec bool
 }
 
 // New creates a new openapi Service and laravel.Package.
@@ -33,11 +36,19 @@ func New(configure ...func(*Config)) *Service {
 }
 
 func (s *Service) applyConfig(base Config, appName string) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	cfg := base
 	for _, fn := range s.configure {
 		if fn != nil {
 			fn(&cfg)
 		}
+	}
+
+	var clonedSpec *Spec
+	if cfg.Spec != nil {
+		clonedSpec = cfg.Spec.Clone()
 	}
 
 	s.mu.Lock()
@@ -46,18 +57,20 @@ func (s *Service) applyConfig(base Config, appName string) {
 	s.cfg = cfg
 	s.appName = strings.TrimSpace(appName)
 
-	if cfg.Spec != nil && !s.hasExplicitSpec {
-		s.spec = cfg.Spec.Clone()
-		s.hasExplicitSpec = true
-	} else if !s.hasExplicitSpec {
-		title := s.appName
-		if title == "" {
-			title = "API"
-		}
-		if s.spec == nil {
-			s.spec = NewSpec(title, "1.0.0")
-		} else if s.spec.Info.Title == "API" && title != "API" {
-			s.spec.Info.Title = title
+	if !s.hasRuntimeSpec {
+		if clonedSpec != nil {
+			s.spec = clonedSpec
+			s.hasConfigSpec = true
+		} else if !s.hasConfigSpec {
+			title := s.appName
+			if title == "" {
+				title = "API"
+			}
+			if s.spec == nil {
+				s.spec = NewSpec(title, "1.0.0")
+			} else if s.spec.Info.Title == "API" && title != "API" {
+				s.spec.Info.Title = title
+			}
 		}
 	}
 }
@@ -79,6 +92,9 @@ func (s *Service) Register(app *laravel.Registrar) error {
 	docsPath, err := ValidateRoutePath(cfg.DocsPath, "OPENAPI_DOCS_PATH")
 	if err != nil {
 		return err
+	}
+	if specPath == docsPath {
+		return fmt.Errorf("%w: docs and spec paths must be distinct", ErrInvalidConfig)
 	}
 
 	app.Services(s)
@@ -114,49 +130,78 @@ func (s *Service) Spec() *Spec {
 
 // SetSpec replaces the active OpenAPI 3.1 specification.
 func (s *Service) SetSpec(spec *Spec) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	var next *Spec
 	if spec == nil {
-		s.spec = NewSpec("API", "1.0.0")
+		next = NewSpec("API", "1.0.0")
 	} else {
-		s.spec = spec.Clone()
+		next = spec.Clone()
 	}
-	s.hasExplicitSpec = true
+
+	s.mu.Lock()
+	s.spec = next
+	s.hasRuntimeSpec = true
+	s.mu.Unlock()
 }
 
-// Mutate acquires a write lock and passes the active Spec to fn for in-place updates.
+// Mutate serializes mutations, runs fn on a detached clone of the active Spec so
+// callbacks can safely read Service state (Config/Spec), and publishes an isolated clone.
 func (s *Service) Mutate(fn func(spec *Spec)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.spec == nil {
-		s.spec = NewSpec("API", "1.0.0")
+	if fn == nil {
+		return
 	}
-	fn(s.spec)
-	s.hasExplicitSpec = true
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.RLock()
+	var working *Spec
+	if s.spec == nil {
+		working = NewSpec("API", "1.0.0")
+	} else {
+		working = s.spec.Clone()
+	}
+	s.mu.RUnlock()
+
+	fn(working)
+	published := working.Clone()
+
+	s.mu.Lock()
+	s.spec = published
+	s.hasRuntimeSpec = true
+	s.mu.Unlock()
 }
 
 func (s *Service) handleSpec(_ *web.Request) *web.Response {
 	s.mu.RLock()
-	enabled := s.cfg.Enabled
+	if !s.cfg.Enabled {
+		s.mu.RUnlock()
+		return web.Abort(http.StatusNotFound)
+	}
 	spec := s.spec.Clone()
 	s.mu.RUnlock()
 
-	if !enabled {
-		return web.Abort(http.StatusNotFound)
-	}
 	return SpecResponse(spec)
 }
 
 func (s *Service) handleDocs(r *web.Request) *web.Response {
 	s.mu.RLock()
-	cfg := s.cfg
-	appName := s.appName
-	spec := s.spec.Clone()
-	s.mu.RUnlock()
-
-	if !cfg.Enabled {
+	if !s.cfg.Enabled {
+		s.mu.RUnlock()
 		return web.Abort(http.StatusNotFound)
 	}
+	cfg := s.cfg
+	appName := s.appName
+	var spec *Spec
+	if s.spec != nil {
+		if cfg.AllowInlineSpec {
+			spec = s.spec.Clone()
+		} else {
+			spec = &Spec{Info: Info{Title: s.spec.Info.Title}}
+		}
+	}
+	s.mu.RUnlock()
 
 	nonce := CSPNonceFromContext(r)
 	opts, err := TryOptionsFromConfig(spec, cfg, appName, nonce)

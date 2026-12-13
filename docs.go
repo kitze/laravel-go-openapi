@@ -568,7 +568,7 @@ const scalarDocsTemplate = `<!doctype html>
           },
         };
 
-        const getThemePreference = () => {
+        let currentTheme = (() => {
           const stored = storage.get(STORAGE_KEYS.theme);
           if (stored && VALID_THEMES.includes(stored)) {
             return stored;
@@ -576,6 +576,16 @@ const scalarDocsTemplate = `<!doctype html>
           return VALID_THEMES.includes(DOCS_CONFIG.defaultTheme)
             ? DOCS_CONFIG.defaultTheme
             : "system";
+        })();
+
+        const getThemePreference = () => currentTheme;
+
+        const setThemePreference = (next) => {
+          if (VALID_THEMES.includes(next)) {
+            currentTheme = next;
+            storage.set(STORAGE_KEYS.theme, next);
+          }
+          return currentTheme;
         };
 
         const resolveTheme = (theme) =>
@@ -612,6 +622,7 @@ const scalarDocsTemplate = `<!doctype html>
           storage,
           systemThemeQuery,
           getThemePreference,
+          setThemePreference,
           resolveTheme,
           applyDocumentTheme,
         };
@@ -668,6 +679,7 @@ const scalarDocsTemplate = `<!doctype html>
           storage,
           systemThemeQuery,
           getThemePreference,
+          setThemePreference,
           resolveTheme,
           applyDocumentTheme,
         } = runtime;
@@ -783,7 +795,7 @@ const scalarDocsTemplate = `<!doctype html>
           themeButton.addEventListener("click", () => {
             const current = getThemePreference();
             const next = themes[(themes.indexOf(current) + 1) % themes.length];
-            storage.set(keys.theme, next);
+            setThemePreference(next);
             syncThemeUi();
           });
         }

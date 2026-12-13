@@ -131,8 +131,11 @@ func NullableSchema(s *Schema) *Schema {
 				}
 			}
 		}
-		if len(cp.Enum) > 0 && slices.Contains(cp.Enum, any(nil)) {
-			// Enum already explicitly permits null; still allow null in type if typed.
+		enumAllowsNull := len(cp.Enum) > 0 && slices.Contains(cp.Enum, any(nil))
+		hasIndependentConstraint := cp.Ref != "" || len(cp.AnyOf) > 0 || len(cp.OneOf) > 0 || len(cp.AllOf) > 0
+		if enumAllowsNull && !hasIndependentConstraint {
+			// Enum already explicitly permits null and no other combinator/$ref rejects null;
+			// still allow null in type if typed.
 		} else {
 			return &Schema{
 				AnyOf: []*Schema{&cp, NullSchema()},

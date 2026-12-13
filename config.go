@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
 	"strings"
 
 	"go.laravel.com/config"
@@ -142,11 +143,16 @@ func configFromEnv(env *config.Env) Config {
 
 // Validate checks security-sensitive configuration fields.
 func (c Config) Validate() error {
-	if _, err := ValidateRoutePath(c.DocsPath, "OPENAPI_DOCS_PATH"); err != nil {
+	docsPath, err := ValidateRoutePath(c.DocsPath, "OPENAPI_DOCS_PATH")
+	if err != nil {
 		return err
 	}
-	if _, err := ValidateRoutePath(c.SpecPath, "OPENAPI_SPEC_PATH"); err != nil {
+	specPath, err := ValidateRoutePath(c.SpecPath, "OPENAPI_SPEC_PATH")
+	if err != nil {
 		return err
+	}
+	if docsPath == specPath {
+		return fmt.Errorf("%w: docs and spec paths must be distinct", ErrInvalidConfig)
 	}
 	if _, err := ValidateScalarScriptURL(c.ScalarCDNURL); err != nil {
 		return err
@@ -208,7 +214,9 @@ func ValidateRoutePath(raw, fieldName string) (string, error) {
 		strings.HasPrefix(trimmed, "//") ||
 		strings.Contains(trimmed, "//") ||
 		strings.Contains(trimmed, "..") ||
-		strings.Contains(trimmed, "\\") {
+		strings.Contains(trimmed, "\\") ||
+		strings.ContainsAny(trimmed, "?#") ||
+		path.Clean(trimmed) != trimmed {
 		return "", fmt.Errorf("%w: invalid %s %q; must be a clean root-relative path", ErrInvalidConfig, fieldName, trimmed)
 	}
 	for i := 0; i < len(trimmed); i++ {

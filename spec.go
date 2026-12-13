@@ -4,10 +4,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 )
+
+var openAPIVersionRE = regexp.MustCompile(`^3\.1\.(0|[1-9][0-9]*)$`)
+
+type cloneKey struct {
+	typ    reflect.Type
+	ptr    uintptr
+	length int
+}
+
+func normalizeHTTPMethod(method HTTPMethod) (HTTPMethod, bool) {
+	m := HTTPMethod(strings.ToLower(strings.TrimSpace(string(method))))
+	switch m {
+	case MethodGet, MethodPost, MethodPut, MethodPatch, MethodDelete, MethodHead, MethodOptions:
+		return m, true
+	default:
+		return "", false
+	}
+}
 
 const (
 	// OpenAPIVersion is the OpenAPI Specification version emitted by Spec.
@@ -124,14 +143,19 @@ func (s *Spec) AddPath(path string, item *PathItem) *Spec {
 }
 
 // AddOperation attaches an Operation for method and path, preserving existing operations on path.
+// Accepts both lowercase OpenAPI methods and standard net/http uppercase method constants.
 func (s *Spec) AddOperation(method HTTPMethod, path string, op *Operation) *Spec {
+	norm, ok := normalizeHTTPMethod(method)
+	if !ok {
+		return s
+	}
 	s.ensurePaths()
 	item := s.Paths[path]
 	if item == nil {
 		item = NewPathItem()
 		s.Paths[path] = item
 	}
-	item.SetOperation(method, op)
+	item.SetOperation(norm, op)
 	return s
 }
 
@@ -192,7 +216,7 @@ func (s *Spec) AddSecurity(schemeName string, scopes ...string) *Spec {
 
 // Validate verifies structural invariants of this OpenAPI 3.1 specification.
 func (s *Spec) Validate() error {
-	if !strings.HasPrefix(strings.TrimSpace(s.OpenAPI), "3.1.") {
+	if !openAPIVersionRE.MatchString(s.OpenAPI) {
 		return fmt.Errorf("%w: got %q", ErrInvalidVersion, s.OpenAPI)
 	}
 	if strings.TrimSpace(s.Info.Title) == "" {
@@ -206,13 +230,22 @@ func (s *Spec) Validate() error {
 			return ErrEmptyServerURL
 		}
 	}
-	for p := range s.Paths {
+	for p, item := range s.Paths {
 		if !strings.HasPrefix(p, "/") {
 			return fmt.Errorf("%w: %q must start with '/'", ErrInvalidPath, p)
 		}
 		for i := 0; i < len(p); i++ {
 			if p[i] <= 0x20 || p[i] >= 0x7f {
 				return fmt.Errorf("%w: %q contains whitespace or control characters", ErrInvalidPath, p)
+			}
+		}
+		templateParams, err := extractPathTemplateParams(p)
+		if err != nil {
+			return err
+		}
+		if item != nil {
+			if err := validatePathItem(p, item, templateParams); err != nil {
+				return err
 			}
 		}
 	}
@@ -281,7 +314,7 @@ func (s *Spec) Clone() *Spec {
 		return nil
 	}
 	seenSchemas := make(map[*Schema]*Schema)
-	seenAny := make(map[uintptr]any)
+	seenAny := make(map[cloneKey]any)
 
 	out := &Spec{
 		OpenAPI: s.OpenAPI,
@@ -334,7 +367,7 @@ func cloneSecurityRequirements(in []SecurityRequirement) []SecurityRequirement {
 	return out
 }
 
-func cloneComponents(c *Components, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *Components {
+func cloneComponents(c *Components, seenSchemas map[*Schema]*Schema, seenAny map[cloneKey]any) *Components {
 	if c == nil {
 		return nil
 	}
@@ -389,7 +422,7 @@ func cloneOAuthFlow(f *OAuthFlow) *OAuthFlow {
 	return &cp
 }
 
-func clonePathItem(p *PathItem, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *PathItem {
+func clonePathItem(p *PathItem, seenSchemas map[*Schema]*Schema, seenAny map[cloneKey]any) *PathItem {
 	if p == nil {
 		return nil
 	}
@@ -413,7 +446,7 @@ func clonePathItem(p *PathItem, seenSchemas map[*Schema]*Schema, seenAny map[uin
 	return out
 }
 
-func cloneOperation(o *Operation, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *Operation {
+func cloneOperation(o *Operation, seenSchemas map[*Schema]*Schema, seenAny map[cloneKey]any) *Operation {
 	if o == nil {
 		return nil
 	}
@@ -444,14 +477,14 @@ func cloneOperation(o *Operation, seenSchemas map[*Schema]*Schema, seenAny map[u
 	return out
 }
 
-func cloneParameter(p Parameter, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) Parameter {
+func cloneParameter(p Parameter, seenSchemas map[*Schema]*Schema, seenAny map[cloneKey]any) Parameter {
 	out := p
 	out.Schema = cloneSchema(p.Schema, seenSchemas, seenAny)
 	out.Example = cloneAnyValue(p.Example, seenAny)
 	return out
 }
 
-func cloneMediaType(m MediaType, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) MediaType {
+func cloneMediaType(m MediaType, seenSchemas map[*Schema]*Schema, seenAny map[cloneKey]any) MediaType {
 	out := MediaType{
 		Schema:  cloneSchema(m.Schema, seenSchemas, seenAny),
 		Example: cloneAnyValue(m.Example, seenAny),
@@ -465,7 +498,7 @@ func cloneMediaType(m MediaType, seenSchemas map[*Schema]*Schema, seenAny map[ui
 	return out
 }
 
-func cloneRequestBody(rb *RequestBody, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *RequestBody {
+func cloneRequestBody(rb *RequestBody, seenSchemas map[*Schema]*Schema, seenAny map[cloneKey]any) *RequestBody {
 	if rb == nil {
 		return nil
 	}
@@ -482,7 +515,7 @@ func cloneRequestBody(rb *RequestBody, seenSchemas map[*Schema]*Schema, seenAny 
 	return out
 }
 
-func cloneResponse(r *Response, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *Response {
+func cloneResponse(r *Response, seenSchemas map[*Schema]*Schema, seenAny map[cloneKey]any) *Response {
 	if r == nil {
 		return nil
 	}
@@ -504,7 +537,7 @@ func cloneResponse(r *Response, seenSchemas map[*Schema]*Schema, seenAny map[uin
 	return out
 }
 
-func cloneSchema(s *Schema, seenSchemas map[*Schema]*Schema, seenAny map[uintptr]any) *Schema {
+func cloneSchema(s *Schema, seenSchemas map[*Schema]*Schema, seenAny map[cloneKey]any) *Schema {
 	if s == nil {
 		return nil
 	}
@@ -575,7 +608,7 @@ func cloneSchema(s *Schema, seenSchemas map[*Schema]*Schema, seenAny map[uintptr
 	return out
 }
 
-func cloneAnyValue(v any, seen map[uintptr]any) any {
+func cloneAnyValue(v any, seen map[cloneKey]any) any {
 	if v == nil {
 		return nil
 	}
@@ -588,17 +621,18 @@ func cloneAnyValue(v any, seen map[uintptr]any) any {
 		return slices.Clone(x)
 	case map[string]any:
 		if x == nil {
-			return nil
+			return x
 		}
 		ptr := reflect.ValueOf(x).Pointer()
+		key := cloneKey{typ: reflect.TypeOf(x), ptr: ptr, length: -1}
 		if ptr != 0 {
-			if existing, ok := seen[ptr]; ok {
+			if existing, ok := seen[key]; ok {
 				return existing
 			}
 		}
 		out := make(map[string]any, len(x))
 		if ptr != 0 {
-			seen[ptr] = out
+			seen[key] = out
 		}
 		for k, val := range x {
 			out[k] = cloneAnyValue(val, seen)
@@ -606,17 +640,18 @@ func cloneAnyValue(v any, seen map[uintptr]any) any {
 		return out
 	case []any:
 		if x == nil {
-			return nil
+			return x
 		}
 		ptr := reflect.ValueOf(x).Pointer()
+		key := cloneKey{typ: reflect.TypeOf(x), ptr: ptr, length: len(x)}
 		if ptr != 0 && len(x) > 0 {
-			if existing, ok := seen[ptr]; ok {
+			if existing, ok := seen[key]; ok {
 				return existing
 			}
 		}
 		out := make([]any, len(x))
 		if ptr != 0 && len(x) > 0 {
-			seen[ptr] = out
+			seen[key] = out
 		}
 		for i, val := range x {
 			out[i] = cloneAnyValue(val, seen)
@@ -624,66 +659,240 @@ func cloneAnyValue(v any, seen map[uintptr]any) any {
 		return out
 	}
 
-	rv := reflect.ValueOf(v)
+	return cloneReflectValue(reflect.ValueOf(v), seen).Interface()
+}
+
+func cloneReflectValue(rv reflect.Value, seen map[cloneKey]any) reflect.Value {
+	if !rv.IsValid() {
+		return rv
+	}
 	switch rv.Kind() {
-	case reflect.Slice:
+	case reflect.Interface:
 		if rv.IsNil() {
-			return v
+			return rv
+		}
+		cp := reflect.New(rv.Type()).Elem()
+		cloned := cloneAnyValue(rv.Elem().Interface(), seen)
+		if cloned != nil {
+			cv := reflect.ValueOf(cloned)
+			if cv.Type().AssignableTo(rv.Type()) {
+				cp.Set(cv)
+				return cp
+			}
+		}
+		cp.Set(rv)
+		return cp
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return rv
 		}
 		ptr := rv.Pointer()
+		key := cloneKey{typ: rv.Type(), ptr: ptr, length: -1}
+		if ptr != 0 {
+			if existing, ok := seen[key]; ok {
+				return reflect.ValueOf(existing)
+			}
+		}
+		cp := reflect.New(rv.Type().Elem())
+		if ptr != 0 {
+			seen[key] = cp.Interface()
+		}
+		elem := cloneReflectValue(rv.Elem(), seen)
+		if elem.IsValid() && elem.Type().AssignableTo(cp.Elem().Type()) {
+			cp.Elem().Set(elem)
+		}
+		return cp
+	case reflect.Slice:
+		if rv.IsNil() {
+			return rv
+		}
+		ptr := rv.Pointer()
+		key := cloneKey{typ: rv.Type(), ptr: ptr, length: rv.Len()}
 		if ptr != 0 && rv.Len() > 0 {
-			if existing, ok := seen[ptr]; ok {
-				return existing
+			if existing, ok := seen[key]; ok {
+				return reflect.ValueOf(existing)
 			}
 		}
 		cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 		if ptr != 0 && rv.Len() > 0 {
-			seen[ptr] = cp.Interface()
+			seen[key] = cp.Interface()
 		}
 		for i := 0; i < rv.Len(); i++ {
-			elem := rv.Index(i)
-			cloned := cloneAnyValue(elem.Interface(), seen)
-			if cloned != nil {
-				cv := reflect.ValueOf(cloned)
-				if cv.Type().AssignableTo(rv.Type().Elem()) {
-					cp.Index(i).Set(cv)
-					continue
-				}
+			elem := cloneReflectValue(rv.Index(i), seen)
+			if elem.IsValid() && elem.Type().AssignableTo(cp.Index(i).Type()) {
+				cp.Index(i).Set(elem)
+			} else {
+				cp.Index(i).Set(rv.Index(i))
 			}
-			cp.Index(i).Set(elem)
 		}
-		return cp.Interface()
+		return cp
+	case reflect.Array:
+		cp := reflect.New(rv.Type()).Elem()
+		for i := 0; i < rv.Len(); i++ {
+			elem := cloneReflectValue(rv.Index(i), seen)
+			if elem.IsValid() && elem.Type().AssignableTo(cp.Index(i).Type()) {
+				cp.Index(i).Set(elem)
+			} else {
+				cp.Index(i).Set(rv.Index(i))
+			}
+		}
+		return cp
 	case reflect.Map:
 		if rv.IsNil() {
-			return v
+			return rv
 		}
 		ptr := rv.Pointer()
+		key := cloneKey{typ: rv.Type(), ptr: ptr, length: -1}
 		if ptr != 0 {
-			if existing, ok := seen[ptr]; ok {
-				return existing
+			if existing, ok := seen[key]; ok {
+				return reflect.ValueOf(existing)
 			}
 		}
 		cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
 		if ptr != 0 {
-			seen[ptr] = cp.Interface()
+			seen[key] = cp.Interface()
 		}
 		iter := rv.MapRange()
 		for iter.Next() {
-			val := iter.Value()
-			cloned := cloneAnyValue(val.Interface(), seen)
-			if cloned != nil {
-				cv := reflect.ValueOf(cloned)
-				if cv.Type().AssignableTo(rv.Type().Elem()) {
-					cp.SetMapIndex(iter.Key(), cv)
-					continue
-				}
+			k := cloneReflectValue(iter.Key(), seen)
+			val := cloneReflectValue(iter.Value(), seen)
+			if !k.IsValid() || !k.Type().AssignableTo(rv.Type().Key()) {
+				k = iter.Key()
 			}
-			cp.SetMapIndex(iter.Key(), val)
+			if !val.IsValid() || !val.Type().AssignableTo(rv.Type().Elem()) {
+				val = iter.Value()
+			}
+			cp.SetMapIndex(k, val)
 		}
-		return cp.Interface()
+		return cp
+	case reflect.Struct:
+		cp := reflect.New(rv.Type()).Elem()
+		cp.Set(rv)
+		rt := rv.Type()
+		for i := 0; i < rv.NumField(); i++ {
+			if !rt.Field(i).IsExported() || !cp.Field(i).CanSet() {
+				continue
+			}
+			cloned := cloneReflectValue(rv.Field(i), seen)
+			if cloned.IsValid() && cloned.Type().AssignableTo(cp.Field(i).Type()) {
+				cp.Field(i).Set(cloned)
+			}
+		}
+		return cp
 	default:
-		return v
+		return rv
 	}
+}
+
+func extractPathTemplateParams(p string) ([]string, error) {
+	var params []string
+	for i := 0; i < len(p); i++ {
+		if p[i] == '}' {
+			return nil, fmt.Errorf("%w: %q has unmatched '}'", ErrInvalidPath, p)
+		}
+		if p[i] == '{' {
+			end := strings.IndexByte(p[i+1:], '}')
+			if end < 0 {
+				return nil, fmt.Errorf("%w: %q has unclosed '{'", ErrInvalidPath, p)
+			}
+			name := p[i+1 : i+1+end]
+			if strings.TrimSpace(name) == "" || strings.ContainsAny(name, "{}/") {
+				return nil, fmt.Errorf("%w: %q has invalid template parameter %q", ErrInvalidPath, p, name)
+			}
+			params = append(params, name)
+			i += end + 1
+		}
+	}
+	return params, nil
+}
+
+func validateParameters(scope string, params []Parameter) (map[string]struct{}, error) {
+	type paramKey struct {
+		name string
+		in   ParameterLocation
+	}
+	seen := make(map[paramKey]struct{}, len(params))
+	pathParams := make(map[string]struct{})
+	for _, param := range params {
+		if strings.TrimSpace(param.Name) == "" {
+			return nil, fmt.Errorf("openapi: %s has parameter with empty name", scope)
+		}
+		if param.In == InPath && !param.Required {
+			return nil, fmt.Errorf("openapi: %s path parameter %q must have required=true", scope, param.Name)
+		}
+		k := paramKey{name: param.Name, in: param.In}
+		if _, dup := seen[k]; dup {
+			return nil, fmt.Errorf("openapi: %s has duplicate parameter (%q, %q)", scope, param.Name, param.In)
+		}
+		seen[k] = struct{}{}
+		if param.In == InPath {
+			pathParams[param.Name] = struct{}{}
+		}
+	}
+	return pathParams, nil
+}
+
+func isValidResponseStatusKey(code string) bool {
+	if code == "default" {
+		return true
+	}
+	if len(code) == 3 && code[0] >= '1' && code[0] <= '5' {
+		if code[1] == 'X' && code[2] == 'X' {
+			return true
+		}
+		if code[1] >= '0' && code[1] <= '9' && code[2] >= '0' && code[2] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePathItem(p string, item *PathItem, templateParams []string) error {
+	pathLevelParams, err := validateParameters("path "+p, item.Parameters)
+	if err != nil {
+		return err
+	}
+	ops := []struct {
+		method string
+		op     *Operation
+	}{
+		{"get", item.Get},
+		{"post", item.Post},
+		{"put", item.Put},
+		{"patch", item.Patch},
+		{"delete", item.Delete},
+		{"head", item.Head},
+		{"options", item.Options},
+	}
+	for _, entry := range ops {
+		if entry.op == nil {
+			continue
+		}
+		scope := fmt.Sprintf("%s %s", strings.ToUpper(entry.method), p)
+		if len(entry.op.Responses) == 0 {
+			return fmt.Errorf("openapi: %s must define at least one response", scope)
+		}
+		for code, resp := range entry.op.Responses {
+			if !isValidResponseStatusKey(code) {
+				return fmt.Errorf("openapi: %s has invalid response key %q", scope, code)
+			}
+			if resp == nil {
+				return fmt.Errorf("openapi: %s has nil response for %q", scope, code)
+			}
+		}
+		opPathParams, err := validateParameters(scope, entry.op.Parameters)
+		if err != nil {
+			return err
+		}
+		for _, tpl := range templateParams {
+			_, inPath := pathLevelParams[tpl]
+			_, inOp := opPathParams[tpl]
+			if !inPath && !inOp {
+				return fmt.Errorf("openapi: %s missing required path parameter %q", scope, tpl)
+			}
+		}
+	}
+	return nil
 }
 
 // Info describes API metadata.
@@ -763,20 +972,28 @@ type PathItem struct {
 // NewPathItem constructs an empty PathItem.
 func NewPathItem() *PathItem { return &PathItem{} }
 
-func (p *PathItem) WithSummary(summary string) *PathItem     { p.Summary = summary; return p }
-func (p *PathItem) WithDescription(desc string) *PathItem    { p.Description = desc; return p }
-func (p *PathItem) AddParameter(param Parameter) *PathItem   { p.Parameters = append(p.Parameters, param); return p }
-func (p *PathItem) WithGet(op *Operation) *PathItem          { p.Get = op; return p }
-func (p *PathItem) WithPost(op *Operation) *PathItem         { p.Post = op; return p }
-func (p *PathItem) WithPut(op *Operation) *PathItem          { p.Put = op; return p }
-func (p *PathItem) WithPatch(op *Operation) *PathItem        { p.Patch = op; return p }
-func (p *PathItem) WithDelete(op *Operation) *PathItem       { p.Delete = op; return p }
-func (p *PathItem) WithHead(op *Operation) *PathItem         { p.Head = op; return p }
-func (p *PathItem) WithOptions(op *Operation) *PathItem      { p.Options = op; return p }
+func (p *PathItem) WithSummary(summary string) *PathItem  { p.Summary = summary; return p }
+func (p *PathItem) WithDescription(desc string) *PathItem { p.Description = desc; return p }
+func (p *PathItem) AddParameter(param Parameter) *PathItem {
+	p.Parameters = append(p.Parameters, param)
+	return p
+}
+func (p *PathItem) WithGet(op *Operation) *PathItem     { p.Get = op; return p }
+func (p *PathItem) WithPost(op *Operation) *PathItem    { p.Post = op; return p }
+func (p *PathItem) WithPut(op *Operation) *PathItem     { p.Put = op; return p }
+func (p *PathItem) WithPatch(op *Operation) *PathItem   { p.Patch = op; return p }
+func (p *PathItem) WithDelete(op *Operation) *PathItem  { p.Delete = op; return p }
+func (p *PathItem) WithHead(op *Operation) *PathItem    { p.Head = op; return p }
+func (p *PathItem) WithOptions(op *Operation) *PathItem { p.Options = op; return p }
 
 // SetOperation assigns op to the matching HTTP method slot on PathItem.
+// Accepts both lowercase OpenAPI methods and standard net/http uppercase method constants.
 func (p *PathItem) SetOperation(method HTTPMethod, op *Operation) *PathItem {
-	switch method {
+	norm, ok := normalizeHTTPMethod(method)
+	if !ok {
+		return p
+	}
+	switch norm {
 	case MethodGet:
 		p.Get = op
 	case MethodPost:
@@ -827,8 +1044,18 @@ func (p *PathItem) Merge(other *PathItem) {
 	if other.Options != nil {
 		p.Options = other.Options
 	}
-	if len(other.Parameters) > 0 {
-		p.Parameters = append(p.Parameters, other.Parameters...)
+	for _, incoming := range other.Parameters {
+		replaced := false
+		for i := range p.Parameters {
+			if p.Parameters[i].Name == incoming.Name && p.Parameters[i].In == incoming.In {
+				p.Parameters[i] = incoming
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			p.Parameters = append(p.Parameters, incoming)
+		}
 	}
 }
 
@@ -860,14 +1087,17 @@ func NewOperation() *Operation {
 	return &Operation{Responses: map[string]*Response{}}
 }
 
-func (o *Operation) WithSummary(summary string) *Operation     { o.Summary = summary; return o }
-func (o *Operation) WithDescription(desc string) *Operation    { o.Description = desc; return o }
-func (o *Operation) WithOperationID(id string) *Operation      { o.OperationID = id; return o }
-func (o *Operation) WithTag(tag string) *Operation             { o.Tags = append(o.Tags, tag); return o }
-func (o *Operation) WithTags(tags ...string) *Operation        { o.Tags = append(o.Tags, tags...); return o }
-func (o *Operation) AddParameter(param Parameter) *Operation   { o.Parameters = append(o.Parameters, param); return o }
+func (o *Operation) WithSummary(summary string) *Operation  { o.Summary = summary; return o }
+func (o *Operation) WithDescription(desc string) *Operation { o.Description = desc; return o }
+func (o *Operation) WithOperationID(id string) *Operation   { o.OperationID = id; return o }
+func (o *Operation) WithTag(tag string) *Operation          { o.Tags = append(o.Tags, tag); return o }
+func (o *Operation) WithTags(tags ...string) *Operation     { o.Tags = append(o.Tags, tags...); return o }
+func (o *Operation) AddParameter(param Parameter) *Operation {
+	o.Parameters = append(o.Parameters, param)
+	return o
+}
 func (o *Operation) WithRequestBody(rb *RequestBody) *Operation { o.RequestBody = rb; return o }
-func (o *Operation) WithDeprecated(dep bool) *Operation        { o.Deprecated = dep; return o }
+func (o *Operation) WithDeprecated(dep bool) *Operation         { o.Deprecated = dep; return o }
 
 // WithJSONRequestBody attaches an application/json RequestBody with schema.
 func (o *Operation) WithJSONRequestBody(schema *Schema, required bool) *Operation {
